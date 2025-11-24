@@ -1,0 +1,639 @@
+<!-- Chosen Palette: Warm Neutrals (bg-gray-100, white) with Teal/Indigo accents for action/status -->
+<!-- Application Structure Plan: A two-tab dashboard for Inventory Management and Production Simulation.
+    1. '庫存管理' (Inventory Management): Features CSV upload for bulk update (stock and unit price) and a real-time table displaying the master inventory list (including unit price and current stock).
+    2. '生產模擬' (Production Simulation): Allows users to select a product and input a batch size, triggering a JS calculation based on a static BOM data structure (to be persisted in Firestore). The results show consumption, remaining stock, and total material cost.
+    This structure is chosen to separate the administrative task (data update) from the operational task (simulation) for better user flow. All data is persisted via Firestore.
+-->
+<!-- Visualization & Content Choices:
+    - Report Info -> Goal -> Viz/Presentation Method -> Interaction -> Justification -> Library/Method
+    - Inventory Data -> Persistent Storage & Update -> Interactive Table & Upload Form -> File Upload, Real-time Snapshot -> Meets update and display requirements -> Firestore, HTML Table, Papaparse.
+    - Production Calculation -> Show consumption & remaining -> Static Text Blocks & Calculated Table -> Product/Batch input, Calculate button -> Provides immediate operational insight -> HTML/JS.
+    - Unit Price -> Display & Calculation -> Table column & Simulation calculation -> Display/Calculation -> Meets unit cost requirement -> JS Data structure & Firestore.
+-->
+<!-- CONFIRMATION: NO SVG graphics used. NO Mermaid JS used. -->
+
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>成大藥品 - 庫存與生產模擬管理系統</title>
+    <!-- 載入 Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- 載入 Firebase CDN 模組 -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, getDoc, setDoc, onSnapshot, collection, query, writeBatch } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        // 啟用 Firestore Debug 模式
+        setLogLevel('Debug');
+
+        // 全局變數定義
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let db = null;
+        let auth = null;
+        let userId = null;
+        let inventoryItems = {}; // {code: {name, stock, unit_price, ...}}
+        let productRecipes = []; // [{product_code, product_name, bom: [...]}]
+
+        // CDN 載入 PapaParse 用於 CSV 解析
+        // 這需要在 head 中同步載入，或者使用 import 語句
+        // 為了簡單，我們假設它在 window.Papa 上
+    </script>
+    <!-- 載入 PapaParse CDN (用於 CSV 檔案解析) -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.4.1/papaparse.min.js"></script>
+    
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=Noto+Sans+TC:wght@400;500;700&display=swap');
+        body {
+            font-family: 'Inter', 'Noto Sans TC', sans-serif;
+            background-color: #f3f4f6;
+        }
+        .tab-button.active {
+            border-color: #0d9488; /* Teal-600 */
+            color: #0d9488;
+            font-weight: 600;
+        }
+        .tab-content.hidden {
+            display: none;
+        }
+        .result-box {
+            background-color: #f0fdfa; /* Teal-50 */
+            border-left: 4px solid #14b8a6; /* Teal-500 */
+        }
+        .numeric-cell {
+            text-align: right;
+            font-family: monospace;
+        }
+    </style>
+</head>
+<body class="p-4 md:p-8">
+
+    <div class="max-w-7xl mx-auto bg-white rounded-2xl shadow-xl p-6 md:p-8">
+        
+        <header class="mb-6 border-b pb-4">
+            <h1 class="text-3xl font-bold text-gray-900">🏭 庫存與生產模擬管理系統</h1>
+            <p class="text-gray-600 mt-2">使用 Firebase 進行資料持久化。請先上傳您的 Excel/CSV 檔案以建立或更新庫存。</p>
+            <p id="auth-status" class="text-xs text-indigo-500 mt-1">正在初始化...</p>
+        </header>
+
+        <!-- 頁籤導航 -->
+        <nav class="flex space-x-6 border-b-2 border-gray-200 mb-6">
+            <button id="tab-btn-inventory" class="tab-button py-3 px-1 text-gray-600 hover:text-gray-900 border-b-4 border-transparent transition-all" onclick="switchTab('inventory')">
+                庫存管理 (含單價)
+            </button>
+            <button id="tab-btn-production" class="tab-button py-3 px-1 text-gray-600 hover:text-gray-900 border-b-4 border-transparent transition-all" onclick="switchTab('production')">
+                生產模擬計算
+            </button>
+        </nav>
+
+        <!-- 頁籤內容 -->
+        <main>
+            
+            <!-- 1. 庫存管理 (Inventory Management) -->
+            <div id="tab-content-inventory" class="tab-content">
+                <section class="mb-8 p-6 bg-indigo-50 rounded-lg border border-indigo-200">
+                    <h2 class="text-xl font-semibold text-indigo-800 mb-4">上傳更新庫存與單價</h2>
+                    <p class="text-indigo-700 mb-4">請上傳您的 CSV 檔案。檔案需包含以下欄位 (不區分大小寫)：<code class="font-mono bg-indigo-200 p-1 rounded">編號</code>, <code class="font-mono bg-indigo-200 p-1 rounded">品名</code>, <code class="font-mono bg-indigo-200 p-1 rounded">本月結存量</code>, <code class="font-mono bg-indigo-200 p-1 rounded">單位</code>, <code class="font-mono bg-indigo-200 p-1 rounded">單價</code>。</p>
+                    <input type="file" id="csv-upload" accept=".csv" class="w-full text-gray-700 mb-4 bg-white p-2 border border-gray-300 rounded-lg">
+                    <button id="upload-button" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-4 rounded-lg transition duration-150 shadow-md disabled:opacity-50" disabled>
+                        💾 處理並更新庫存資料
+                    </button>
+                    <div id="upload-message" class="mt-3 text-sm"></div>
+                </section>
+
+                <h2 class="text-xl font-semibold text-gray-800 mb-4 mt-6">當前庫存清單 (含單價)</h2>
+                <input type="text" id="inventory-search" class="w-full p-3 border border-gray-300 rounded-lg shadow-sm focus:ring-2 focus:ring-teal-500 focus:border-teal-500 mb-4" placeholder="🔍 搜尋物料編號或品名...">
+                <div id="inventory-table-container" class="overflow-x-auto rounded-lg shadow border">
+                    <div class="p-6 text-center text-gray-500">等待資料庫載入中...</div>
+                </div>
+            </div>
+
+            <!-- 2. 生產模擬計算 (Production Simulation) -->
+            <div id="tab-content-production" class="tab-content hidden">
+                <p class="text-gray-700 mb-6">您可以在此模擬生產一批成品所需消耗的原料及物料，並查看庫存的變化。</p>
+
+                <section class="mb-8 p-6 bg-teal-50 rounded-lg border border-teal-200">
+                    <h2 class="text-xl font-semibold text-teal-800 mb-4">模擬輸入</h2>
+                    
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+                        <div>
+                            <label for="product-select" class="block text-sm font-medium text-gray-700 mb-1">選擇成品</label>
+                            <select id="product-select" class="w-full p-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-teal-500 focus:border-teal-500" disabled>
+                                <option value="">請先選擇產品</option>
+                                <!-- Options populated by JS -->
+                            </select>
+                        </div>
+                        <div>
+                            <label for="batch-size" class="block text-sm font-medium text-gray-700 mb-1">生產批次數量 (單位: 組/盒/T...)</label>
+                            <input type="number" id="batch-size" min="1" value="1000" class="w-full p-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-teal-500 focus:border-teal-500">
+                        </div>
+                    </div>
+
+                    <button id="simulate-button" class="mt-6 w-full bg-teal-600 hover:bg-teal-700 text-white font-bold py-3 px-4 rounded-lg transition duration-150 shadow-md disabled:opacity-50" disabled>
+                        🔬 開始模擬計算
+                    </button>
+                </section>
+
+                <section id="simulation-results" class="hidden">
+                    <h2 class="text-xl font-semibold text-gray-800 mb-4">模擬結果分析</h2>
+
+                    <!-- 總成本 KPI -->
+                    <div class="result-box p-6 rounded-lg shadow-md mb-6">
+                        <h3 class="text-sm font-medium text-teal-700 uppercase">預估物料總成本</h3>
+                        <p id="total-cost" class="text-3xl font-bold text-teal-900 mt-2">TWD 0.00</p>
+                        <p class="text-xs text-teal-600 mt-1">此成本為消耗物料的總單價加總 (不含人工/製造成本)。</p>
+                    </div>
+
+                    <!-- 消耗與結餘明細 -->
+                    <h3 class="text-lg font-semibold text-gray-800 mb-3">物料消耗與庫存結餘明細</h3>
+                    <div id="simulation-table-container" class="overflow-x-auto rounded-lg shadow border">
+                        <div class="p-6 text-center text-gray-500">請先執行模擬。</div>
+                    </div>
+                </section>
+            </div>
+
+        </main>
+    </div>
+
+    <!-- JavaScript 邏輯 (使用 type="module" 處理 ES 模組導入) -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, getDoc, setDoc, onSnapshot, collection, query, writeBatch, runTransaction } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // 啟用 Firestore Debug 模式
+        setLogLevel('Debug');
+
+        // --- 1. 全局變數和 Firebase 初始化 ---
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let db = null;
+        let auth = null;
+        let userId = null;
+        let isAuthReady = false;
+
+        let currentTab = 'inventory';
+        let inventoryItems = {}; // Master data: {code: {name, stock, unit_price, ...}}
+        let productRecipes = []; // BOM: [{product_code, product_name, bom: [...]}]
+
+        const INVENTORY_COLLECTION_PATH = `artifacts/${appId}/public/data/inventory_items`;
+        const RECIPE_COLLECTION_PATH = `artifacts/${appId}/public/data/product_recipes`;
+        
+        // --- 2. 初始數據 (包含單價和 BOM) ---
+        
+        // 合併所有庫存數據，並加入單價（模擬數據）
+        const initialInventoryData = [
+            // 原料 (MA-...)
+            { code: "MA-12", name: "Acetaminophen (powder)", stock: 1237.48, unit: "kg", unit_price: 55.00, type: "Raw" },
+            { code: "MT-29", name: "Trisodium Glycyrrhizinate", stock: 3.723, unit: "kg", unit_price: 250.00, type: "Raw" },
+            { code: "MA-06", name: "Acyclovir Micronized", stock: 15.299, unit: "kg", unit_price: 1500.00, type: "Raw" },
+            // 一般物料/包材 (NC-...)
+            { code: "NC-CS-001", name: "花盒10T", stock: 6898, unit: "pcs", unit_price: 3.50, type: "General" },
+            { code: "NB-CS-001", name: "說明書", stock: 5731, unit: "pcs", unit_price: 0.80, type: "General" },
+            { code: "NA-CS-001", name: "1000T標籤", stock: 532, unit: "pcs", unit_price: 1.20, type: "General" },
+            { code: "NC-220", name: "博舒痛錠 花盒", stock: 3649, unit: "pcs", unit_price: 4.10, type: "General" },
+            { code: "NR-AB", name: "紙箱 AB號", stock: 209, unit: "pcs", unit_price: 15.00, type: "General" },
+            { code: "NB-114", name: "比他贊錠 說明書", stock: 763, unit: "pcs", unit_price: 0.90, type: "General" },
+            { code: "NV-114", name: "鋁箔", stock: 1, unit: "roll", unit_price: 50000.00, type: "General" }
+        ];
+
+        // 模擬產品配方 (BOM)
+        const initialRecipeData = [
+            {
+                product_code: "PROD-001",
+                product_name: "成杏清痛寧加強錠",
+                batch_unit: "組/10T", // 假設單位為 10 粒一組
+                bom: [
+                    // 每 10T 需要 0.01kg
+                    { material_code: "MA-12", quantity_per_unit: 0.01, unit: "kg" }, 
+                    // 每 10T 需要 1 個花盒
+                    { material_code: "NC-CS-001", quantity_per_unit: 1, unit: "pcs" }, 
+                    // 每 10T 需要 1 個說明書
+                    { material_code: "NB-CS-001", quantity_per_unit: 1, unit: "pcs" }, 
+                ]
+            },
+            {
+                product_code: "PROD-002",
+                product_name: "比他贊錠 0.5毫克",
+                batch_unit: "組/盒",
+                bom: [
+                    { material_code: "MA-06", quantity_per_unit: 0.005, unit: "kg" },
+                    { material_code: "NB-114", quantity_per_unit: 1, unit: "pcs" },
+                    { material_code: "NV-114", quantity_per_unit: 0.0001, unit: "roll" } 
+                ]
+            }
+        ];
+
+        // --- 3. Firebase 設置與認證 ---
+        async function initializeFirebase() {
+            try {
+                const app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+
+                // 處理認證
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+
+                // 設置 Auth 狀態監聽
+                onAuthStateChanged(auth, user => {
+                    if (user) {
+                        userId = user.uid;
+                        document.getElementById('auth-status').textContent = `✅ 認證成功 (User ID: ${userId})`;
+                        isAuthReady = true;
+                        // 啟動資料庫監聽與初始數據載入
+                        loadInitialDataAndListen();
+                    } else {
+                        document.getElementById('auth-status').textContent = `❌ 認證失敗/匿名登入中`;
+                    }
+                });
+
+            } catch (error) {
+                console.error("Firebase Initialization Error:", error);
+                document.getElementById('auth-status').textContent = `❌ Firebase 連線錯誤: ${error.message}`;
+            }
+        }
+
+        // --- 4. 資料庫操作：載入初始數據和監聽 ---
+        async function loadInitialDataAndListen() {
+            if (!isAuthReady || !db) return;
+
+            // 檢查並寫入初始配方 (Recipe)
+            try {
+                const recipeDocRef = doc(db, RECIPE_COLLECTION_PATH, 'metadata');
+                const recipeDocSnap = await getDoc(recipeDocRef);
+
+                if (!recipeDocSnap.exists()) {
+                    // 第一次運行，寫入所有初始配方
+                    const batch = writeBatch(db);
+                    initialRecipeData.forEach(recipe => {
+                        const recipeRef = doc(db, RECIPE_COLLECTION_PATH, recipe.product_code);
+                        batch.set(recipeRef, recipe);
+                    });
+                    batch.set(recipeDocRef, { initialized: true }); // 寫入標記
+                    await batch.commit();
+                    console.log("Recipes initialized and written to Firestore.");
+                }
+
+                // 監聽並載入所有配方數據
+                onSnapshot(collection(db, RECIPE_COLLECTION_PATH), (snapshot) => {
+                    const recipes = [];
+                    snapshot.forEach(doc => {
+                        if (doc.id !== 'metadata') {
+                            recipes.push(doc.data());
+                        }
+                    });
+                    productRecipes = recipes;
+                    populateProductSelector(); // 更新產品下拉選單
+                    document.getElementById('simulate-button').disabled = false; // 啟用模擬按鈕
+                });
+
+            } catch (error) {
+                console.error("Recipe and Product Initialization/Listening Error:", error);
+            }
+
+            // 監聽並載入所有庫存數據
+            onSnapshot(collection(db, INVENTORY_COLLECTION_PATH), (snapshot) => {
+                const items = {};
+                if (snapshot.empty) {
+                    // 如果庫存為空，寫入初始庫存數據
+                    initializeInventoryData(initialInventoryData);
+                    return;
+                }
+                
+                snapshot.forEach(doc => {
+                    const item = doc.data();
+                    items[item.code] = item;
+                });
+                inventoryItems = items;
+                renderInventoryTable(Object.values(inventoryItems));
+                document.getElementById('upload-button').disabled = false; // 啟用上傳按鈕
+            }, (error) => {
+                console.error("Inventory Listening Error:", error);
+            });
+        }
+
+        async function initializeInventoryData(data) {
+             const batch = writeBatch(db);
+             const now = new Date().toISOString();
+             data.forEach(item => {
+                const itemRef = doc(db, INVENTORY_COLLECTION_PATH, item.code);
+                batch.set(itemRef, { ...item, last_updated: now });
+            });
+            await batch.commit();
+            console.log("Initial Inventory Data written to Firestore.");
+        }
+
+        // --- 5. 頁籤切換邏輯 ---
+        window.switchTab = (tabName) => {
+            currentTab = tabName;
+            
+            document.querySelectorAll('.tab-button').forEach(btn => btn.classList.remove('active'));
+            document.getElementById(`tab-btn-${tabName}`).classList.add('active');
+
+            document.querySelectorAll('.tab-content').forEach(content => content.classList.add('hidden'));
+            document.getElementById(`tab-content-${tabName}`).classList.remove('hidden');
+
+            if (tabName === 'inventory') {
+                renderInventoryTable(Object.values(inventoryItems));
+            } else if (tabName === 'production') {
+                document.getElementById('simulation-results').classList.add('hidden');
+            }
+        };
+
+        // --- 6. 庫存管理 (Inventory Tab) ---
+
+        // 渲染庫存表格
+        function renderInventoryTable(data) {
+            const container = document.getElementById('inventory-table-container');
+            const searchTerm = document.getElementById('inventory-search').value.toLowerCase();
+            
+            const filteredData = data.filter(item => 
+                item.code.toLowerCase().includes(searchTerm) || item.name.toLowerCase().includes(searchTerm)
+            );
+
+            if (filteredData.length === 0) {
+                 container.innerHTML = `<div class="p-6 text-center text-gray-500">
+                    ${data.length === 0 ? '資料庫中沒有庫存項目。請上傳 CSV。' : `找不到與 "${searchTerm}" 相關的物料。`}
+                 </div>`;
+                 return;
+            }
+
+            let tableHTML = `<table class="min-w-full divide-y divide-gray-200">
+                <thead class="bg-gray-50">
+                    <tr>
+                        <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase">編號</th>
+                        <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase">品名</th>
+                        <th class="px-6 py-3 text-right text-xs font-medium text-gray-500 uppercase">單價 (TWD)</th>
+                        <th class="px-6 py-3 text-right text-xs font-medium text-gray-500 uppercase">本月結存量</th>
+                        <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase">單位</th>
+                    </tr>
+                </thead>
+                <tbody class="bg-white divide-y divide-gray-200">`;
+            
+            filteredData.forEach(item => {
+                tableHTML += `<tr>
+                    <td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">${item.code}</td>
+                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-700">${item.name}</td>
+                    <td class="px-6 py-4 whitespace-nowrap text-sm numeric-cell text-green-700 font-semibold">$${item.unit_price ? item.unit_price.toFixed(2) : 'N/A'}</td>
+                    <td class="px-6 py-4 whitespace-nowrap text-sm numeric-cell">${item.stock ? item.stock.toLocaleString(undefined, { maximumFractionDigits: 3 }) : 0}</td>
+                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">${item.unit}</td>
+                </tr>`;
+            });
+
+            tableHTML += `</tbody></table>`;
+            container.innerHTML = tableHTML;
+        }
+
+        // 監聽搜尋輸入
+        document.getElementById('inventory-search').addEventListener('input', () => {
+            renderInventoryTable(Object.values(inventoryItems));
+        });
+
+        // 處理 CSV 上傳
+        document.getElementById('csv-upload').addEventListener('change', (event) => {
+            const file = event.target.files[0];
+            const uploadMessage = document.getElementById('upload-message');
+            uploadMessage.className = 'mt-3 text-sm';
+            uploadMessage.textContent = '檔案已選取，點擊按鈕進行處理。';
+        });
+
+        document.getElementById('upload-button').addEventListener('click', () => {
+            const file = document.getElementById('csv-upload').files[0];
+            const uploadMessage = document.getElementById('upload-message');
+            if (!file) {
+                uploadMessage.textContent = '請先選擇一個 CSV 檔案。';
+                uploadMessage.classList.add('text-red-600');
+                return;
+            }
+
+            uploadMessage.textContent = '正在解析檔案...';
+            uploadMessage.classList.remove('text-red-600');
+            uploadMessage.classList.add('text-indigo-600');
+
+            // 使用 PapaParse 解析 CSV
+            window.Papa.parse(file, {
+                header: true,
+                dynamicTyping: true,
+                skipEmptyLines: true,
+                complete: function(results) {
+                    processUploadedData(results.data, uploadMessage);
+                },
+                error: function(error) {
+                    uploadMessage.textContent = `CSV 解析錯誤: ${error.message}`;
+                    uploadMessage.classList.add('text-red-600');
+                }
+            });
+        });
+
+        // 將解析後的數據更新到 Firestore
+        async function processUploadedData(data, uploadMessage) {
+            const requiredFields = ['編號', '本月結存量', '單價', '品名', '單位'];
+            const standardHeaders = ['編號', '品名', '本月結存量', '單價', '單位'];
+            
+            // 尋找匹配的欄位名稱 (忽略大小寫和空格)
+            const mapKeys = (item) => {
+                const newItem = {};
+                for (const key in item) {
+                    const normalizedKey = key.trim().toLowerCase().replace(/\s/g, '');
+                    if (normalizedKey.includes('編號') && !newItem.code) newItem.code = String(item[key]).trim();
+                    if (normalizedKey.includes('品名') && !newItem.name) newItem.name = String(item[key]).trim();
+                    if (normalizedKey.includes('結存量') && !newItem.stock) newItem.stock = Number(item[key]);
+                    if (normalizedKey.includes('單價') && !newItem.unit_price) newItem.unit_price = Number(item[key]);
+                    if (normalizedKey.includes('單位') && !newItem.unit) newItem.unit = String(item[key]).trim();
+                }
+                return newItem;
+            };
+
+            const updates = [];
+            let validCount = 0;
+            const now = new Date().toISOString();
+
+            data.forEach(row => {
+                const item = mapKeys(row);
+                if (item.code && typeof item.stock === 'number' && typeof item.unit_price === 'number') {
+                    updates.push({
+                        code: item.code,
+                        name: item.name || '未知品名',
+                        stock: item.stock,
+                        unit: item.unit || 'pcs',
+                        unit_price: item.unit_price,
+                        type: item.code.startsWith('M') ? 'Raw' : 'General', // 簡單類型判斷
+                        last_updated: now
+                    });
+                    validCount++;
+                }
+            });
+
+            if (validCount === 0) {
+                uploadMessage.textContent = `檔案解析完成，但找不到任何包含「編號」、「本月結存量」和「單價」的有效項目。請檢查您的欄位名稱。`;
+                uploadMessage.classList.remove('text-indigo-600');
+                uploadMessage.classList.add('text-red-600');
+                return;
+            }
+
+            uploadMessage.textContent = `已找到 ${validCount} 個有效項目，正在寫入資料庫...`;
+            uploadMessage.classList.add('text-indigo-600');
+
+            try {
+                const batch = writeBatch(db);
+                updates.forEach(item => {
+                    const itemRef = doc(db, INVENTORY_COLLECTION_PATH, item.code);
+                    // 使用 setDoc 合併資料，確保不會覆蓋其他欄位，但我們這裡只關心這些字段
+                    batch.set(itemRef, item);
+                });
+                await batch.commit();
+
+                uploadMessage.textContent = `✅ 成功更新 ${validCount} 個庫存項目！`;
+                uploadMessage.classList.remove('text-indigo-600');
+                uploadMessage.classList.add('text-green-600');
+                document.getElementById('csv-upload').value = null; // 清空檔案選擇
+            } catch (e) {
+                console.error("Error writing batch to Firestore:", e);
+                uploadMessage.textContent = `❌ 資料庫寫入失敗: ${e.message}`;
+                uploadMessage.classList.add('text-red-600');
+            }
+        }
+
+        // --- 7. 生產模擬 (Production Tab) ---
+
+        // 填充產品下拉選單
+        function populateProductSelector() {
+            const select = document.getElementById('product-select');
+            select.innerHTML = '<option value="">請選擇產品</option>';
+            productRecipes.forEach(recipe => {
+                const option = document.createElement('option');
+                option.value = recipe.product_code;
+                option.textContent = `${recipe.product_name} (${recipe.batch_unit})`;
+                select.appendChild(option);
+            });
+            select.disabled = false;
+        }
+
+        // 執行模擬計算
+        document.getElementById('simulate-button').addEventListener('click', () => {
+            simulateProduction();
+        });
+
+        function simulateProduction() {
+            const productCode = document.getElementById('product-select').value;
+            const batchSize = Number(document.getElementById('batch-size').value);
+            const resultsDiv = document.getElementById('simulation-results');
+            const tableContainer = document.getElementById('simulation-table-container');
+
+            resultsDiv.classList.remove('hidden');
+            tableContainer.innerHTML = `<div class="p-6 text-center text-gray-500">正在計算...</div>`;
+            document.getElementById('total-cost').textContent = 'TWD 0.00';
+
+            if (!productCode) {
+                tableContainer.innerHTML = `<div class="p-6 text-center text-red-600">請先選擇一個成品。</div>`;
+                return;
+            }
+            if (batchSize <= 0 || isNaN(batchSize)) {
+                tableContainer.innerHTML = `<div class="p-6 text-center text-red-600">請輸入有效的批次數量 (大於 0)。</div>`;
+                return;
+            }
+
+            const recipe = productRecipes.find(r => r.product_code === productCode);
+            if (!recipe) {
+                tableContainer.innerHTML = `<div class="p-6 text-center text-red-600">找不到該產品的配方資料。</div>`;
+                return;
+            }
+
+            let totalMaterialCost = 0;
+            const simulationResults = [];
+
+            recipe.bom.forEach(bomItem => {
+                const masterItem = inventoryItems[bomItem.material_code];
+
+                // 檢查是否所有必要的數據都存在
+                if (!masterItem || typeof masterItem.stock !== 'number' || typeof masterItem.unit_price !== 'number') {
+                    simulationResults.push({
+                        name: masterItem ? masterItem.name : `物料代碼 ${bomItem.material_code}`,
+                        status: '⚠️ 庫存或單價缺失',
+                        required: (bomItem.quantity_per_unit * batchSize).toFixed(3),
+                        stock: 'N/A',
+                        remaining: 'N/A',
+                        cost: 0
+                    });
+                    return;
+                }
+
+                const requiredQuantity = bomItem.quantity_per_unit * batchSize;
+                const remainingStock = masterItem.stock - requiredQuantity;
+                const cost = requiredQuantity * masterItem.unit_price;
+                totalMaterialCost += cost;
+
+                simulationResults.push({
+                    name: masterItem.name,
+                    status: remainingStock >= 0 ? '✅ 庫存充足' : '❌ 庫存不足',
+                    required: requiredQuantity.toFixed(3),
+                    stock: masterItem.stock.toFixed(3),
+                    remaining: remainingStock.toFixed(3),
+                    cost: cost
+                });
+            });
+
+            // 渲染結果
+            document.getElementById('total-cost').textContent = `TWD ${totalMaterialCost.toLocaleString(undefined, { minimumFractionDigits: 2 })}`;
+            renderSimulationTable(simulationResults);
+        }
+
+        // 渲染模擬結果表格
+        function renderSimulationTable(results) {
+            const container = document.getElementById('simulation-table-container');
+            
+            let tableHTML = `<table class="min-w-full divide-y divide-gray-200">
+                <thead class="bg-gray-50">
+                    <tr>
+                        <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase">物料品名</th>
+                        <th class="px-6 py-3 text-right text-xs font-medium text-gray-500 uppercase">生產所需數量</th>
+                        <th class="px-6 py-3 text-right text-xs font-medium text-gray-500 uppercase">當前庫存</th>
+                        <th class="px-6 py-3 text-right text-xs font-medium text-gray-500 uppercase">預計結餘量</th>
+                        <th class="px-6 py-3 text-right text-xs font-medium text-gray-500 uppercase">預估成本 (TWD)</th>
+                        <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase">狀態</th>
+                    </tr>
+                </thead>
+                <tbody class="bg-white divide-y divide-gray-200">`;
+            
+            results.forEach(result => {
+                const remainingColor = result.remaining !== 'N/A' && Number(result.remaining) < 0 ? 'text-red-600 font-bold' : 'text-gray-700';
+                const statusColor = result.status.includes('不足') || result.status.includes('缺失') ? 'bg-red-100 text-red-800' : 'bg-green-100 text-green-800';
+
+                tableHTML += `<tr>
+                    <td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">${result.name}</td>
+                    <td class="px-6 py-4 whitespace-nowrap text-sm numeric-cell">${result.required}</td>
+                    <td class="px-6 py-4 whitespace-nowrap text-sm numeric-cell">${result.stock}</td>
+                    <td class="px-6 py-4 whitespace-nowrap text-sm numeric-cell ${remainingColor}">${result.remaining}</td>
+                    <td class="px-6 py-4 whitespace-nowrap text-sm numeric-cell text-green-700">$${result.cost.toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
+                    <td class="px-6 py-4 whitespace-nowrap">
+                        <span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full ${statusColor}">
+                            ${result.status}
+                        </span>
+                    </td>
+                </tr>`;
+            });
+
+            tableHTML += `</tbody></table>`;
+            container.innerHTML = tableHTML;
+        }
+
+        // --- 8. 啟動應用程式 ---
+        initializeFirebase();
+        switchTab('inventory');
+
+    </script>
+</body>
+</html>
